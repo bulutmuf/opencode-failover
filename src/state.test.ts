@@ -1,22 +1,23 @@
 import { describe, it, expect, beforeAll, afterAll } from "bun:test"
-import { existsSync, mkdirSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import path from "node:path"
+import os from "node:os"
 import { KeyPool } from "./lib/state.ts"
 
-const TEST_DIR = "C:\\Users\\Burak\\AppData\\Local\\Temp\\opencode_state_test"
+let testDir = ""
 
 describe("KeyPool", () => {
   beforeAll(() => {
-    Bun.env.OPENCODE_FAILOVER_TEST_DIR = TEST_DIR
-    if (!existsSync(TEST_DIR)) mkdirSync(TEST_DIR, { recursive: true })
+    testDir = mkdtempSync(path.join(os.tmpdir(), "opencode-failover-state-"))
+    Bun.env.OPENCODE_FAILOVER_TEST_DIR = testDir
   })
 
   afterAll(() => {
     delete Bun.env.OPENCODE_FAILOVER_TEST_DIR
-    if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true, force: true })
+    if (testDir && existsSync(testDir)) rmSync(testDir, { recursive: true, force: true })
   })
 
-  it("rotates keys round-robin by weight", () => {
+  it("rotates keys round-robin by weight starting with the first key", () => {
     const pool = new KeyPool()
     pool.register("test", {
       keys: ["key-a", "key-b"],
@@ -28,13 +29,14 @@ describe("KeyPool", () => {
     const picks: string[] = []
     for (let i = 0; i < 6; i++) picks.push(pool.pick("test"))
 
+    expect(picks[0]).toBe("key-a")
     const aCount = picks.filter((k) => k === "key-a").length
     const bCount = picks.filter((k) => k === "key-b").length
     expect(aCount).toBe(4)
     expect(bCount).toBe(2)
   })
 
-  it("quarantines rate-limited key and picks another", () => {
+  it("quarantines rate-limited key and picks the immediate next key without skipping", () => {
     const pool = new KeyPool()
     pool.register("test", {
       keys: ["key-a", "key-b", "key-c"],
@@ -42,10 +44,13 @@ describe("KeyPool", () => {
       scheme: "Bearer",
     })
 
-    const before = pool.pick("test")
-    pool.quarantine("test", before, null, "429 rate limit")
-    const after = pool.pick("test")
-    expect(after).not.toBe(before)
+    const first = pool.pick("test")
+    expect(first).toBe("key-a")
+    pool.quarantine("test", first, null, "429 rate limit")
+    const second = pool.pick("test")
+    expect(second).toBe("key-b")
+    const third = pool.pick("test")
+    expect(third).toBe("key-c")
   })
 
   it("disables permanently", () => {
@@ -124,7 +129,7 @@ describe("KeyPool", () => {
 
     await new Promise((r) => setTimeout(r, 600))
 
-    const picked = pool.pick("test")
+    pool.pick("test")
     expect(pool.status("test").filter((k) => k.status === "active").length).toBeGreaterThanOrEqual(1)
   })
 
@@ -172,5 +177,72 @@ describe("KeyPool", () => {
     const picks = new Set<string>()
     for (let i = 0; i < 10; i++) picks.add(pool.pick("test"))
     expect(picks.has("key-b")).toBe(false)
+  })
+
+  it("resets consecutiveErrors on recordSuccess", () => {
+    const pool = new KeyPool()
+    pool.register("test", {
+      keys: ["key-a", "key-b"],
+      header: "Authorization",
+      scheme: "Bearer",
+    })
+
+    pool.quarantine("test", "key-a", 10, "429")
+    pool.recordSuccess("test", "key-a")
+
+    const state = pool.status("test").find((k) => k.key === "key-a")!
+    expect(state.status).toBe("active")
+    expect(state.consecutiveErrors).toBe(0)
+    expect(state.lastErrorMessage).toBe("")
+  })
+
+  it("tracks hasProvider, hasAvailableKey, getEarliestQuarantineExpiry, and unregister", () => {
+    const pool = new KeyPool()
+    expect(pool.hasProvider("test")).toBe(false)
+    expect(pool.hasAvailableKey("test")).toBe(false)
+
+    pool.register("test", {
+      keys: ["key-a", "key-b"],
+      header: "Authorization",
+      scheme: "Bearer",
+    })
+    expect(pool.hasProvider("test")).toBe(true)
+    expect(pool.hasAvailableKey("test")).toBe(true)
+    expect(pool.getEarliestQuarantineExpiry("test")).toBeNull()
+
+    pool.quarantine("test", "key-a", 10_000, "429")
+    expect(pool.hasAvailableKey("test")).toBe(true)
+
+    pool.quarantine("test", "key-b", 3_000, "429")
+    expect(pool.hasAvailableKey("test")).toBe(false)
+    const earliest = pool.getEarliestQuarantineExpiry("test")
+    expect(earliest).not.toBeNull()
+    expect(earliest! - Date.now()).toBeLessThanOrEqual(3_500)
+
+    expect(pool.unregister("test")).toBe(true)
+    expect(pool.hasProvider("test")).toBe(false)
+    expect(pool.unregister("test")).toBe(false)
+  })
+
+  it("preserves existing key state when re-registering additional keys", () => {
+    const pool = new KeyPool()
+    pool.register("test", {
+      keys: ["key-a", "key-b"],
+      header: "Authorization",
+      scheme: "Bearer",
+    })
+    pool.disable("test", "key-a", "401")
+
+    pool.register("test", {
+      keys: ["key-a", "key-b", "key-c"],
+      header: "Authorization",
+      scheme: "Bearer",
+      weight: { "key-c": 3 },
+    })
+
+    const statuses = pool.status("test")
+    expect(statuses.find((k) => k.key === "key-a")!.status).toBe("disabled")
+    expect(statuses.find((k) => k.key === "key-b")!.status).toBe("active")
+    expect(statuses.find((k) => k.key === "key-c")!.weight).toBe(3)
   })
 })
