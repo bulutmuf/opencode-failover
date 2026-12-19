@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-19
+
+### Added
+- **OpenCode V2 support**: The plugin now targets the V2 plugin API (`@opencode/plugin`) with `Plugin.define({ id, setup })` for the server and TUI parts.
+- **Native session hooks**: Failover runs on `http.request`, `http.response`, and `retry` hooks, plus `experimental.ws.handshake` for WebSocket-streaming providers. The retry hook forces a fast retry with the next key when one is available.
+- **Typed RPC contract**: New `opencode-failover/rpc` export (`FailoverRpc`) with `getPoolState`, `resetPool`, and live `notice` / `stateChanged` events. The TUI consumes it via `context.client.rpc`.
+- **V2 integration credentials**: Provider credentials are read and connected through `ctx.integration` instead of writing `auth.json` or the OpenCode database.
+- **Server commands**: `/keychain-status` and `/keychain-reset`, printing output as a synthetic message without starting an LLM turn.
+- **TUI dashboard actions**: `ctrl+i` for key details and `ctrl+r` for pool reset inside the model picker.
+
+### Changed
+- **TUI rewritten for V2**: `@opencode/plugin/tui` with `context.keymap.layer` and Promise-based dialogs. Model switching now uses `session.switchModel` instead of injecting keystrokes into the renderer.
+- **Scoped fetch fallback**: The `fetch` patch remains only for requests the native hooks do not handle, deduplicated through a `WeakSet<Request>`.
+- **HTTP 402 handling**: Now quarantines with bounded backoff instead of permanently disabling a key, so replenished credits recover without a restart.
+- **403 handling**: Workspace-access mismatches rotate to the next key instead of permanently disabling it.
+- **Provider defaults**: Anthropic defaults to `x-api-key` and Google to `x-goog-api-key`.
+- **Configuration**: `.env` files are loaded from `~/.env`, `~/.config/opencode/.env`, the project directory, and `OPENCODE_FAILOVER_ENV_FILE`. `<PROVIDER>_API_KEYS` and `OPENCODE_FAILOVER_KEYS` merge instead of shadowing each other.
+- **Dependencies**: Dropped `zod` and `@opencode-ai/plugin`.
+
+### Fixed
+- **Weighted round-robin skipping**: The cursor now advances over the stable weighted slot list, so removing a quarantined or disabled key no longer shifts indices and skips keys.
+- **Live pool sync**: `keychain-setup` and `keychain-remove` now update the running pool immediately and preserve custom header/scheme settings.
+- **401/402 failover bypass**: Auth and quota failures now rotate or disable the key instead of returning the failing response unchanged.
+- **Quota error shapes**: Detects `FreeUsageLimitError`, `QuotaExceeded`, and related V2 error bodies.
+
+### Removed
+- **`version-check.ts`**: Superseded by OpenCode's built-in plugin update checking.
+- **`auth.ts`**: Replaced by V2 integration credentials.
+- **TUI auto-registration**: No longer writes `tui.json`; V2 loads the `./tui` part of configured plugins automatically.
+
 ## [2.0.3] - 2026-07-08
 
 ### Fixed

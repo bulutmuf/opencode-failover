@@ -1,5 +1,6 @@
 assets/
 documents/
+.v2-port/
 .github/
 *.test.ts
 tsconfig.json

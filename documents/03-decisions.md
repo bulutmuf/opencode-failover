@@ -13,18 +13,17 @@
 
 ## Config
 
-Three sources, merged in this precedence:
+Sources, per provider, first match wins:
 
 1. `OPENCODE_FAILOVER_PROVIDERS` env (JSON map of provider configs).
-2. `OPENCODE_FAILOVER_KEYS` env (JSON map of string array keys per provider).
-3. `<ID>_API_KEYS` env (comma list per provider), merged with options.
-4. `opencode.json` plugin options.
+2. `<ID>_API_KEYS` env and `OPENCODE_FAILOVER_KEYS` env (JSON map of string array keys per provider), merged.
+3. `opencode.json` plugin options.
 
-`header` defaults to `Authorization`; `scheme` defaults to `Bearer`.
+`.env` files (`~/.env`, `~/.config/opencode/.env`, project `.env`, `OPENCODE_FAILOVER_ENV_FILE`) are loaded at startup; already-set shell env vars win. `header` defaults per provider (`Authorization`/`Bearer`, `x-api-key` for Anthropic, `x-goog-api-key` for Google).
 
 ## Rotation algorithm
 
-Slot-based weighted round-robin. Each active key is repeated `weight` times in a flat slots array; a monotonic cursor picks the next slot modulo array length. Default weight is 1.
+Slot-based weighted round-robin. Each active key is repeated `weight` times in a flat slots array; a monotonic cursor advances over the stable full slot list, skipping inactive entries, and picks the next slot. Default weight is 1.
 
 ## Failover triggers
 
@@ -32,30 +31,39 @@ Slot-based weighted round-robin. Each active key is repeated `weight` times in a
 |---|---|
 | 429 + rate-limit patterns | quarantine |
 | 5xx | quarantine |
+| 402 | quarantine (bounded backoff) |
+| 403 workspace mismatch | rotate |
 | ResourceExhausted / quota | overload (2s quarantine) |
-| 401 / 402 / 403 | disable |
+| 401 | disable |
+| 403 (other) | disable |
 
 ## Alternatives considered
 
-### `chat.headers` hook vs `global fetch patch`
+### Request interception: V1 hook vs fetch patch vs V2 session hooks
 
-**Option A: `chat.headers` hook** — inject Authorization header via OpenCode plugin hook before each chat request.
-*(This was the v1 approach).*
+**Option A: `chat.headers` hook (V1)** — inject Authorization header via OpenCode plugin hook before each chat request.
 
 | Pros | Cons |
 |---|---|
 | Native plugin API | Doesn't intercept background requests (title generation, autocomplete) |
 | Safe | Requires waiting for `session.error` to catch failures, which is slow |
 
-**Option B: `global fetch patch` (chosen for v2)** — monkey-patch `globalThis.fetch` to intercept all outbound HTTP requests made by OpenCode.
+**Option B: `global fetch patch` (V1 line, v2.x)** — monkey-patch `globalThis.fetch` to intercept all outbound HTTP requests.
 
 | Pros | Cons |
 |---|---|
-| Intercepts 100% of network traffic (autocomplete, titles, embeddings) | Invasive (modifies Node global) |
-| Can read raw HTTP response status/headers immediately | Need to parse JWTs / existing headers to map to the correct provider |
-| Bypasses OpenCode's retry layer, allowing instant silent failovers | |
+| Intercepts 100% of network traffic | Invasive (modifies a global) |
+| Reads raw HTTP response immediately | Needs header/token matching to map requests to providers |
 
-**Decision**: `global fetch patch` for v2. The requirement to support background requests like title-generation safely without blowing up the user's primary chat session necessitated intercepting traffic at the absolute lowest level.
+**Option C: V2 session hooks (chosen for v3.0.0)** — `http.request`, `http.response`, `retry`, and `experimental.ws.handshake`.
+
+| Pros | Cons |
+|---|---|
+| Native and scoped; covers `primary`, `compaction`, `title`, `generate` | Requires OpenCode V2 |
+| Provider is resolved from the event model, no token reverse-matching | WebSocket hooks are experimental |
+| Can override retry policy (fast key switch) | Providers that bypass hooks still need the fallback |
+
+**Decision**: V2 session hooks are primary. The `fetch` patch remains only as a scoped fallback for requests the hooks do not handle (marked through a `WeakSet<Request>` to prevent double handling). The V1 line (2.x) keeps the global fetch patch.
 
 ### Disabling vs permanent removal
 

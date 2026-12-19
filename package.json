@@ -1,6 +1,6 @@
 {
   "name": "opencode-failover",
-  "version": "2.0.7",
+  "version": "3.0.0",
   "description": "OpenCode plugin for automatic API-key failover and rotation across multiple provider keys",
   "type": "module",
   "license": "MIT",
@@ -24,29 +24,37 @@
     "llm"
   ],
   "exports": {
-    "./server": {
-      "import": "./src/index.ts",
-      "config": {}
-    },
-    "./tui": {
-      "import": "./src/lib/tui.tsx",
-      "config": {}
-    }
+    ".": "./src/index.ts",
+    "./server": "./src/index.ts",
+    "./tui": "./src/lib/tui.tsx",
+    "./rpc": "./src/rpc.ts"
   },
+  "files": [
+    "src/index.ts",
+    "src/rpc.ts",
+    "src/lib",
+    "README.md",
+    "LICENSE"
+  ],
   "main": "./src/index.ts",
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
-    "@opencode-ai/plugin": "^1.0.0",
-    "zod": "^3.0.0"
+    "@opencode/plugin": "^2.3.0",
+    "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "solid-js": {
+      "optional": true
+    }
   },
   "devDependencies": {
-    "@opencode-ai/plugin": "^1.0.0",
+    "@opencode/plugin": "2.6.4",
     "@types/bun": "latest",
-    "typescript": "^5.5.0",
-    "zod": "^3.0.0"
+    "solid-js": "^1.9.0",
+    "typescript": "^5.5.0"
   },
   "engines": {
     "bun": ">=1.0.0"

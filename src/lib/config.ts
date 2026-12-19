@@ -1,22 +1,69 @@
-import { z } from "zod"
 import { existsSync, readFileSync } from "node:fs"
 import { writeFile } from "node:fs/promises"
 import path from "node:path"
-import { readAuth } from "./auth.ts"
+import os from "node:os"
+import { defaultAuthConfig } from "./providers.ts"
 
-const ProviderConfigSchema = z.object({
-  keys: z.array(z.string().min(1)).min(1),
-  header: z.string().default("Authorization"),
-  scheme: z.string().default("Bearer"),
-  weight: z.record(z.string(), z.number().positive()).optional(),
-})
-
-export type ProviderConfig = z.infer<typeof ProviderConfigSchema>
-
-type Options = Record<string, ProviderConfig>
+export interface ProviderConfig {
+  keys: string[]
+  header: string
+  scheme: string
+  weight?: Record<string, number>
+}
 
 const PROVIDERS_ENV_KEY = "OPENCODE_FAILOVER_PROVIDERS"
 export const KEYCHAIN_JSON_KEY = "OPENCODE_FAILOVER_KEYS"
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+export function parseProviderConfig(raw: unknown, providerID?: string): ProviderConfig {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid provider config: expected an object")
+  }
+
+  if (!Array.isArray(raw.keys) || raw.keys.length === 0) {
+    throw new Error("Invalid provider config: keys must be a non-empty array of strings")
+  }
+  const keys: string[] = []
+  for (const item of raw.keys) {
+    if (typeof item !== "string" || item.length === 0) {
+      throw new Error("Invalid provider config: every key must be a non-empty string")
+    }
+    keys.push(item)
+  }
+
+  const defaults = providerID ? defaultAuthConfig(providerID) : { header: "Authorization", scheme: "Bearer" }
+
+  if (raw.header !== undefined && typeof raw.header !== "string") {
+    throw new Error("Invalid provider config: header must be a string")
+  }
+  if (raw.scheme !== undefined && typeof raw.scheme !== "string") {
+    throw new Error("Invalid provider config: scheme must be a string")
+  }
+
+  let weight: Record<string, number> | undefined
+  if (raw.weight !== undefined) {
+    if (!isRecord(raw.weight)) {
+      throw new Error("Invalid provider config: weight must be an object mapping keys to positive numbers")
+    }
+    weight = {}
+    for (const [k, v] of Object.entries(raw.weight)) {
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+        throw new Error(`Invalid provider config: weight for "${k}" must be a positive number`)
+      }
+      weight[k] = v
+    }
+  }
+
+  return {
+    keys,
+    header: raw.header ?? defaults.header,
+    scheme: raw.scheme ?? defaults.scheme,
+    ...(weight ? { weight } : {}),
+  }
+}
 
 function envMap(): Map<string, string> {
   return new Map(
@@ -27,40 +74,41 @@ function envMap(): Map<string, string> {
 export function parseEnvProviders(): Map<string, ProviderConfig> {
   const raw = Bun.env[PROVIDERS_ENV_KEY]
   if (!raw) return new Map()
-  let parsed: Record<string, ProviderConfig>
+  let parsed: unknown
   try {
-    parsed = JSON.parse(raw) as Record<string, ProviderConfig>
+    parsed = JSON.parse(raw)
   } catch {
     return new Map()
   }
+  if (!isRecord(parsed)) return new Map()
   const result = new Map<string, ProviderConfig>()
   for (const [id, cfg] of Object.entries(parsed)) {
-    const validated = ProviderConfigSchema.parse(cfg)
+    const validated = parseProviderConfig(cfg, id)
     result.set(id, validated)
   }
   return result
 }
 
 export function parseEnvKeys(id: string): string[] | null {
-  const json = readKeychainJson(envMap())
-  const fromJson = json.get(id)
-  if (fromJson) return fromJson
-
   const upcase = id.replace(/[^a-zA-Z0-9]/g, "_").toUpperCase()
   const raw = Bun.env[`${upcase}_API_KEYS`]
-  if (!raw) return null
-  return raw.split(",").map((k) => k.trim()).filter(Boolean)
+  const envKeys = raw ? raw.split(",").map((k) => k.trim()).filter(Boolean) : []
+
+  const json = readKeychainJson(envMap())
+  const fromJson = json.get(id) ?? []
+
+  const combined = [...new Set([...envKeys, ...fromJson])]
+  return combined.length > 0 ? combined : null
 }
 
 export function parseOptionsProviders(options: unknown): Map<string, ProviderConfig> {
-  if (!options || typeof options !== "object") return new Map()
+  if (!isRecord(options)) return new Map()
+  const providers = options.providers
+  if (!isRecord(providers)) return new Map()
   const result = new Map<string, ProviderConfig>()
-  const obj = options as Record<string, unknown>
-  const providers = obj.providers
-  if (!providers || typeof providers !== "object") return new Map()
-  for (const [id, cfg] of Object.entries(providers as Record<string, ProviderConfig>)) {
+  for (const [id, cfg] of Object.entries(providers)) {
     try {
-      const validated = ProviderConfigSchema.parse(cfg)
+      const validated = parseProviderConfig(cfg, id)
       result.set(id, validated)
     } catch {
       continue
@@ -69,42 +117,56 @@ export function parseOptionsProviders(options: unknown): Map<string, ProviderCon
   return result
 }
 
-export function loadProviderConfig(
-  providerID: string,
-  opts?: unknown,
-): ProviderConfig | null {
+export function loadProviderConfig(providerID: string, opts?: unknown): ProviderConfig | null {
   const fromEnv = parseEnvProviders().get(providerID)
   if (fromEnv) return fromEnv
 
   const envKeys = parseEnvKeys(providerID)
+  const fromOpts = parseOptionsProviders(opts).get(providerID)
+
   if (envKeys) {
-    const fromOpts = parseOptionsProviders(opts).get(providerID)
-    const merged = { ...{ keys: envKeys, header: "Authorization", scheme: "Bearer" }, ...fromOpts }
-    return ProviderConfigSchema.parse(merged)
+    const defaults = defaultAuthConfig(providerID)
+    const mergedKeys = fromOpts ? [...new Set([...envKeys, ...fromOpts.keys])] : envKeys
+    return parseProviderConfig(
+      {
+        keys: mergedKeys,
+        header: fromOpts?.header ?? defaults.header,
+        scheme: fromOpts?.scheme ?? defaults.scheme,
+        ...(fromOpts?.weight ? { weight: fromOpts.weight } : {}),
+      },
+      providerID,
+    )
   }
 
-  const fromOptsOnly = parseOptionsProviders(opts).get(providerID)
-  return fromOptsOnly ?? null
+  return fromOpts ?? null
 }
 
 export function discoverEnvProviders(): Map<string, ProviderConfig> {
   const result = new Map<string, ProviderConfig>()
 
-  const envVars = envMap()
-  for (const [id, keys] of readKeychainJson(envVars)) {
-    if (keys.length === 0) continue
-    result.set(id, { keys, header: "Authorization", scheme: "Bearer" })
-  }
-
   for (const [key, value] of Object.entries(Bun.env)) {
     if (!key.endsWith("_API_KEYS")) continue
     if (key === PROVIDERS_ENV_KEY || key === KEYCHAIN_JSON_KEY) continue
     const providerID = key.slice(0, -"_API_KEYS".length).toLowerCase()
-    if (!value || result.has(providerID)) continue
+    if (!value) continue
     const keys = value.split(",").map((k) => k.trim()).filter(Boolean)
     if (keys.length === 0) continue
-    result.set(providerID, { keys, header: "Authorization", scheme: "Bearer" })
+    const defaults = defaultAuthConfig(providerID)
+    result.set(providerID, { keys, header: defaults.header, scheme: defaults.scheme })
   }
+
+  const envVars = envMap()
+  for (const [id, keys] of readKeychainJson(envVars)) {
+    if (keys.length === 0) continue
+    const existing = result.get(id)
+    if (existing) {
+      existing.keys = [...new Set([...existing.keys, ...keys])]
+    } else {
+      const defaults = defaultAuthConfig(id)
+      result.set(id, { keys, header: defaults.header, scheme: defaults.scheme })
+    }
+  }
+
   return result
 }
 
@@ -113,11 +175,19 @@ export function readKeychainJson(envVars: Map<string, string>): Map<string, stri
   const raw = envVars.get(KEYCHAIN_JSON_KEY)
   if (!raw) return result
   try {
-    const parsed = JSON.parse(raw) as Record<string, string[]>
+    const parsed = JSON.parse(raw) as unknown
+    if (!isRecord(parsed)) return result
     for (const [id, keys] of Object.entries(parsed)) {
-      if (Array.isArray(keys)) result.set(id, keys.filter((k) => typeof k === "string" && k.length > 0))
+      if (Array.isArray(keys)) {
+        result.set(
+          id,
+          keys.filter((k): k is string => typeof k === "string" && k.length > 0),
+        )
+      }
     }
-  } catch {}
+  } catch {
+    // ignore malformed JSON
+  }
   return result
 }
 
@@ -125,14 +195,17 @@ export function discoverJsonProviders(envVars: Map<string, string>): Map<string,
   const result = new Map<string, ProviderConfig>()
   for (const [id, keys] of readKeychainJson(envVars)) {
     if (keys.length === 0) continue
-    result.set(id, { keys, header: "Authorization", scheme: "Bearer" })
+    const defaults = defaultAuthConfig(id)
+    result.set(id, { keys, header: defaults.header, scheme: defaults.scheme })
   }
   return result
 }
 
 export async function writeKeychainJson(filePath: string, providers: Map<string, string[]>): Promise<void> {
   const obj: Record<string, string[]> = {}
-  for (const [id, keys] of providers) { if (keys.length > 0) obj[id] = keys }
+  for (const [id, keys] of providers) {
+    if (keys.length > 0) obj[id] = keys
+  }
   await writeEnvKey(filePath, KEYCHAIN_JSON_KEY, JSON.stringify(obj))
 }
 
@@ -153,22 +226,6 @@ export async function migrateLegacyKeys(filePath: string): Promise<Map<string, s
   return new Map([...json, ...legacy])
 }
 
-export async function importFromAuthJson(filePath: string): Promise<Map<string, { keys: string[], metadata?: Record<string, string> }>> {
-  const auth = readAuth()
-
-  const result = new Map<string, { keys: string[], metadata?: Record<string, string> }>()
-  for (const [id, entry] of Object.entries(auth)) {
-    if (entry?.type !== "api" || !entry?.key) continue
-    if (entry.key && !result.has(id)) {
-      const metadata: Record<string, string> = {}
-      if (entry.metadata?.account_id) metadata.account_id = entry.metadata.account_id
-      if (entry.metadata?.accountId) metadata.account_id = entry.metadata.accountId
-      result.set(id, { keys: [entry.key], metadata: Object.keys(metadata).length ? metadata : undefined })
-    }
-  }
-  return result
-}
-
 export function providerIDs(opts?: unknown): string[] {
   const fromEnv = Array.from(parseEnvProviders().keys())
   const fromOpts = Array.from(parseOptionsProviders(opts).keys())
@@ -176,10 +233,7 @@ export function providerIDs(opts?: unknown): string[] {
   return [...new Set([...fromEnv, ...fromOpts, ...fromDiscovered])]
 }
 
-export function validateProviderConfig(
-  providerID: string,
-  opts?: unknown,
-): ProviderConfig {
+export function validateProviderConfig(providerID: string, opts?: unknown): ProviderConfig {
   const config = loadProviderConfig(providerID, opts)
   if (!config) throw new Error(`No keys configured for provider "${providerID}"`)
   return config
@@ -189,6 +243,33 @@ export function envFilePath(directory: string): string {
   const custom = Bun.env.OPENCODE_FAILOVER_ENV_FILE
   if (custom) return path.isAbsolute(custom) ? custom : path.resolve(directory, custom)
   return path.join(directory, ".env")
+}
+
+export function loadAllEnv(directory?: string): void {
+  const home = os.homedir()
+  const configDir = Bun.env.OPENCODE_CONFIG_DIR || path.join(home, ".config", "opencode")
+  const custom = Bun.env.OPENCODE_FAILOVER_ENV_FILE
+  const candidates: string[] = [path.join(home, ".env"), path.join(configDir, ".env")]
+  if (directory) {
+    candidates.push(path.join(directory, ".env"))
+  }
+  if (custom) {
+    candidates.push(path.isAbsolute(custom) ? custom : path.resolve(directory ?? process.cwd(), custom))
+  }
+
+  const merged = new Map<string, string>()
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue
+    for (const [k, v] of readEnvFile(candidate)) {
+      merged.set(k, v)
+    }
+  }
+
+  for (const [k, v] of merged) {
+    if (Bun.env[k] === undefined || Bun.env[k] === "") {
+      Bun.env[k] = v
+    }
+  }
 }
 
 export function readEnvFile(filePath: string): Map<string, string> {
