@@ -34,11 +34,16 @@ opencode
 
 ```json
 {
-  "plugin": [["opencode-failover", {
-    "providers": {
-      "nvidia": { "keys": ["nvapi-xxx", "nvapi-yyy"] }
+  "plugins": [
+    {
+      "package": "opencode-failover",
+      "options": {
+        "providers": {
+          "nvidia": { "keys": ["nvapi-xxx", "nvapi-yyy"] }
+        }
+      }
     }
-  }]]
+  ]
 }
 ```
 

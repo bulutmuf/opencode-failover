@@ -7,8 +7,8 @@ API keys are loaded at plugin startup from environment variables (`.env`). The p
 ### File Storage
 
 - **`~/.env` (or project `.env`)**: When using the `keychain-setup` tool, keys are securely appended to your `.env` file.
-- **`~/.config/opencode/failover-state.json`**: This file stores the *state* (weights, quarantine timers) of the pool. **Keys are masked** in this file (`nvapi...abc`) so it is safe.
-- **`~/.local/share/opencode/auth.json`**: The plugin backs up and restores OpenCode's native keys here to ensure a seamless fallback when you disable the plugin. The keys written here are your actual keys.
+- **`~/.config/opencode/failover-state.json`**: This file stores the *state* (weights, quarantine timers) of the pool. **Keys are masked** in this file (`nvap...abc`) so it is safe to inspect.
+- **OpenCode native credentials**: the plugin reads the active credential through the V2 integration API (`ctx.integration.connection.active/resolve`) and connects providers with `ctx.integration.connect.key`. It does not write `auth.json` or OpenCode's database directly.
 
 ### Key masking
 

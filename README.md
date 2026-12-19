@@ -9,9 +9,9 @@
   <a href="https://github.com/bulutmuf/opencode-failover/stargazers"><img src="https://img.shields.io/github/stars/bulutmuf/opencode-failover?style=flat-square" alt="Stars"></a>
   <img src="https://img.shields.io/badge/TypeScript-5.9-blue?style=flat-square&logo=typescript" alt="TypeScript">
   <img src="https://img.shields.io/badge/Bun-1.0+-FBF0DF?style=flat-square&logo=bun" alt="Bun">
-  <img src="https://img.shields.io/badge/OpenCode-1.17+-FF6B35?style=flat-square" alt="OpenCode">
+  <img src="https://img.shields.io/badge/OpenCode-2.0+-FF6B35?style=flat-square" alt="OpenCode">
   <a href="https://github.com/bulutmuf/opencode-failover/issues"><img src="https://img.shields.io/github/issues/bulutmuf/opencode-failover?style=flat-square" alt="Issues"></a>
-  <img src="https://img.shields.io/badge/Test-39-orange?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/Test-90-orange?style=flat-square" alt="Tests">
 </p>
 
 <p align="center">
@@ -24,13 +24,16 @@
 
 - Multiple keys per provider with weighted round-robin distribution
 - Automatic quarantine on [rate-limit (429)](#error-classification) with [exponential backoff](#quarantine-schedule)
-- Permanent disable on [auth failure (401/403)](#error-classification)
+- Key rotation on quota, billing and workspace errors, permanent disable only on auth/permission failures ([401, non-workspace 403](#error-classification))
 - Works with [NVIDIA NIM](https://build.nvidia.com), [OpenRouter](https://openrouter.ai), [Anthropic](https://console.anthropic.com), [OpenAI](https://platform.openai.com), and any OpenCode-compatible provider
+- Built on the native OpenCode V2 plugin API and session hooks
+
+> **OpenCode V1 users:** the V1-compatible line is `opencode-failover@^2.0.7`. Version 3.x targets OpenCode V2 only.
 
 ## Quick Start
 
 ```bash
-opencode plugin opencode-failover
+opencode plugin add opencode-failover
 ```
 
 Set your API keys. Ask the LLM in the TUI (natural language):
@@ -104,7 +107,7 @@ One provider, multiple keys, zero downtime.
 ### Option 1: OpenCode CLI (recommended)
 
 ```bash
-opencode plugin opencode-failover
+opencode plugin add opencode-failover
 ```
 
 This installs the package and updates your [`opencode.json`](https://opencode.ai/docs/config) automatically.
@@ -115,11 +118,11 @@ This installs the package and updates your [`opencode.json`](https://opencode.ai
 npm install opencode-failover
 ```
 
-Then add to your `opencode.json`:
+Then add to your `opencode.json(c)`:
 
 ```json
 {
-  "plugin": ["opencode-failover"]
+  "plugins": ["opencode-failover"]
 }
 ```
 
@@ -131,11 +134,11 @@ cd opencode-failover
 bun install
 ```
 
-Then configure OpenCode to load it from the source directory. Add to your `opencode.json`:
+Then configure OpenCode to load it from the source directory. V2 local plugin paths must be directories, so point at the repository root. Add to your `opencode.json(c)`:
 
 ```json
 {
-  "plugin": ["/path/to/opencode-failover/src/index.ts"]
+  "plugins": ["/path/to/opencode-failover"]
 }
 ```
 
@@ -168,19 +171,22 @@ export OPENCODE_FAILOVER_PROVIDERS='{
 
 ```json
 {
-  "plugin": [
-    ["opencode-failover", {
-      "providers": {
-        "nvidia": {
-          "keys": ["nvapi-key1", "nvapi-key2", "nvapi-key3"],
-          "scheme": "Bearer"
-        },
-        "openrouter": {
-          "keys": ["sk-or-key1", "sk-or-key2"],
-          "header": "Authorization"
+  "plugins": [
+    {
+      "package": "opencode-failover",
+      "options": {
+        "providers": {
+          "nvidia": {
+            "keys": ["nvapi-key1", "nvapi-key2", "nvapi-key3"],
+            "scheme": "Bearer"
+          },
+          "openrouter": {
+            "keys": ["sk-or-key1", "sk-or-key2"],
+            "header": "Authorization"
+          }
         }
       }
-    }]
+    }
   ]
 }
 ```
@@ -196,38 +202,46 @@ export OPENCODE_FAILOVER_PROVIDERS='{
 
 ### Precedence
 
-1. `OPENCODE_FAILOVER_PROVIDERS` env (full JSON) overrides everything
-2. `OPENCODE_FAILOVER_KEYS` env (JSON key map) overrides individual env vars
-3. `<PROVIDER>_API_KEYS` env + `opencode.json` options (merged)
-4. `opencode.json` options only
+For each provider, the first match wins:
+
+1. `OPENCODE_FAILOVER_PROVIDERS` env (full JSON provider config)
+2. `<PROVIDER>_API_KEYS` env and `OPENCODE_FAILOVER_KEYS` env, merged (header/scheme/weight from `opencode.json` options when present)
+3. `opencode.json` plugin options only
+
+`.env` files are loaded at startup from `~/.env`, `~/.config/opencode/.env`, the project `.env`, and `OPENCODE_FAILOVER_ENV_FILE` (in that order, later files override earlier ones). Already-set shell environment variables always win over `.env` values.
 
 ## How It Works
 
 ```
-Request    -->  Plugin intercepts via global fetch patch
-             -->  Identifies provider by existing Authorization header
+Request    -->  OpenCode V2 session hook (http.request)
+             -->  Matches the provider from the request model
              -->  Picks next key (weighted round-robin)
-             -->  Sets Authorization header
+             -->  Sets the provider auth header (Authorization / x-api-key / x-goog-api-key)
              -->  OpenCode makes LLM call
-             -->  Success? Done.
-             -->  Error?   Plugin classifies HTTP response:
-                    429 / rate-limit  -->  Quarantine key (exponential backoff)
-                    401 / 403 / 402  -->  Disable key permanently
+             -->  Success? Record success, done.
+             -->  Error?   http.response / retry hook classifies:
+                    429 / quota      -->  Quarantine key (retry-after or exponential backoff)
+                    401              -->  Disable key permanently
+                    402              -->  Quarantine key (bounded backoff, recovers when credits return)
+                    403 workspace    -->  Rotate key
                     5xx              -->  Quarantine key temporarily
-                    ResourceExhausted -->  Overload action (2s backoff)
-             -->  Next request picks a different key
+             -->  retry hook forces a fast retry with the next key when one is available
              -->  Quarantined keys auto-release when timer expires
 ```
+
+A `fetch` patch remains installed as a scoped fallback for providers that bypass the session hooks. It skips any request already handled by the native hooks.
 
 ### Error classification
 
 | Error | Action | Behavior |
 |-------|--------|----------|
 | [429](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/429) | Quarantine | Exponential backoff: 60s, 120s, 240s, 300s cap |
-| [401](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401) / [403](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403) | Disable | Permanent, requires manual re-enable |
-| [402](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/402) | Disable | Billing error, permanent |
+| [401](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401) | Disable | Permanent, requires manual re-enable |
+| [402](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/402) | Quarantine | Bounded backoff, recovers automatically when credits return |
+| [403](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403) workspace mismatch | Rotate | Key belongs to another workspace, rotate |
+| [403](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403) other | Disable | Key lacks permissions |
 | [5xx](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status#server_error_responses) | Quarantine | Temporary, same backoff as 429 |
-| Rate-limit pattern | Quarantine | Detected in body/message text |
+| Rate-limit pattern | Quarantine | Detected in body/message text (`FreeUsageLimitError`, `QuotaExceeded`, ...) |
 | Overload pattern | Quarantine | 2s backoff (ResourceExhausted) |
 | Other | Ignore | No action taken |
 
@@ -257,21 +271,28 @@ Example output:
 
 ```
 ## nvidia
-  nvapi...abc [w=2] -- active
-  nvapi...def -- QUARANTINED until 2026-07-04T12:35:00.000Z
-  nvapi...ghi -- active
-  [2 active, 1 quarantined, 0 disabled]
+  [active]   nvap...abc -- weight: 2x
+  [QUAR]     nvap...def -- until: 2026-07-04T12:35:00.000Z (60s backoff, error #1: Rate limited)
+  [DISABLED] nvap...ghi -- reason: Auth failed (401)
+  ### Summary: 1 active, 1 quarantined, 1 disabled
 ```
 
 ## TUI Dashboard
 
 Type `/keychain` in the prompt (or `/failover`, `/opencode-failover`) to open the keychain dashboard.
 
-The dashboard displays live key counts and allows you to instantly search and select models from all your configured providers, automatically switching the current session.
+The dashboard displays live key counts and allows you to instantly search and select models from all your configured providers, switching the current session with `session.switchModel`.
 
-The dashboard is read-only — use LLM tools (`keychain-setup`/`keychain-remove`) to manage keys.
+Footer actions inside the model picker:
 
-The TUI plugin auto-registers on first start. A `~/.config/opencode/tui.json` backup is created before any changes.
+- `ctrl+i` - key details (masked keys, quarantine timers, error reasons)
+- `ctrl+r` - reset quarantined and disabled keys
+
+The dashboard is read-only for key management - use LLM tools (`keychain-setup`/`keychain-remove`) for that.
+
+Live pool state and failover notices reach the TUI through the plugin RPC contract (`./rpc`). If RPC is unavailable, the TUI falls back to the masked `~/.config/opencode/failover-state.json`.
+
+The server part also registers `/keychain-status` and `/keychain-reset` commands, which print their output as a synthetic message without starting an LLM turn.
 
 ## Supported Providers
 
@@ -281,8 +302,9 @@ Works with any provider that uses API key authentication:
 |----------|---------|----------------|---------|
 | [NVIDIA NIM](https://build.nvidia.com) | `NVIDIA_API_KEYS` | Bearer | `nim` |
 | [OpenRouter](https://openrouter.ai) | `OPENROUTER_API_KEYS` | Bearer | |
-| [Anthropic](https://console.anthropic.com) | `ANTHROPIC_API_KEYS` | Bearer | |
+| [Anthropic](https://console.anthropic.com) | `ANTHROPIC_API_KEYS` | `x-api-key` | |
 | [OpenAI](https://platform.openai.com) | `OPENAI_API_KEYS` | Bearer | |
+| [Google](https://ai.google.dev) | `GOOGLE_API_KEYS` | `x-goog-api-key` | |
 | Cloudflare Workers AI | `CLOUDFLARE_WORKERS_AI_API_KEYS` | Bearer | `cf`, `cloudflare` |
 | Any custom | `<PROVIDER>_API_KEYS` | Bearer | |
 
@@ -311,20 +333,26 @@ Logs key injection, quarantine decisions, and provider pool initialization.
 
 ```
 src/
-  index.ts          Plugin factory: hooks wiring + tools
+  index.ts            V2 server entrypoint: Plugin.define, tools, commands, RPC
+  rpc.ts              Typed ./rpc contract: pool state, reset, notice/stateChanged events
   lib/
     config.ts         Env + options parser
     state.ts          KeyPool: rotation, quarantine, backoff
     classify.ts       Error classifier: status/body -> action
-    auth.ts           Native key backup/restore from auth.json
-    fetch-patch.ts    Global fetch monkey-patch interceptor
-    shared.ts         Masked state file (~/.opencode/failover-state.json)
-    version-check.ts  npm registry poll for new versions
+    credentials.ts    V2 integration/credential bootstrap
+    session-hooks.ts  Native V2 http.request / http.response / retry hooks
+    fetch-patch.ts    Scoped fetch fallback (skips hook-handled requests)
+    providers.ts      Provider names, aliases, auth header defaults
+    shared.ts         Masked state file (~/.config/opencode/failover-state.json)
     tui.tsx           TUI dashboard: /keychain slash command
-  state.test.ts     7 tests
-  classify.test.ts  19 tests
-  config.test.ts    7 tests
-  auth.test.ts      6 tests
+  index.test.ts       Server entrypoint, tools, commands, RPC
+  tui.test.ts         TUI keymap, dialogs, model switch, RPC fallback
+  state.test.ts       Key pool rotation, quarantine, weights
+  classify.test.ts    Error classification table
+  config.test.ts      Env and options parsing
+  credentials.test.ts V2 credential import/connect
+  fetch-patch.test.ts Scoped fallback interception
+  session-hooks.test.ts Native hook failover behavior
 documents/
   00-architecture.md
   01-error-patterns.md
@@ -351,7 +379,7 @@ See [`documents/`](documents/) for detailed Architecture Decision Records:
 | [Provider Guides](documents/04-provider-guides.md) | Per-provider setup (NVIDIA, OpenRouter, Anthropic, OpenAI, custom) |
 | [Troubleshooting](documents/05-troubleshooting.md) | Common issues, debug mode, key status inspection |
 | [Security](documents/06-security.md) | Key masking, env safety, production risks |
-| [Changelog](documents/07-changelog.md) | v0.1.0 release notes |
+| [Changelog](documents/07-changelog.md) | Full version history |
 | [Contributing](documents/08-contributing.md) | Dev setup, commit format, test rules, PR flow |
 | [FAQ](documents/09-faq.md) | Provider compatibility, edge cases, debugging |
 

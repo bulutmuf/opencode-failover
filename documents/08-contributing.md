@@ -60,8 +60,10 @@ type(scope): summary
 | `config` | Configuration parsing (`src/lib/config.ts`) |
 | `state` | Key pool logic (`src/lib/state.ts`) |
 | `classify` | Error classification (`src/lib/classify.ts`) |
-| `hooks` | Plugin hook wiring (`src/index.ts` chat.headers, event) |
-| `tool` | `keychain-status` tool |
+| `hooks` | Native V2 session hooks (`src/lib/session-hooks.ts`) |
+| `tool` | LLM tools (`keychain-*`) |
+| `tui` | TUI part (`src/lib/tui.tsx`) |
+| `rpc` | RPC contract (`src/rpc.ts`) |
 | `ci` | GitHub Actions workflows |
 | (none) | Cross-cutting changes |
 
@@ -72,7 +74,7 @@ feat(config): add env var fallback for provider keys
 fix(classify): handle missing statusCode gracefully
 test(state): add edge case for all-keys-disabled scenario
 docs: update troubleshooting guide
-chore: bump @opencode-ai/plugin to 1.17.14
+chore: bump @opencode/plugin to 2.6.4
 ```
 
 ## Testing
@@ -113,8 +115,8 @@ bun test src/state.test.ts  # Single file
 
 - Cover positive, negative, and edge cases.
 - Use `bun:test` (not Jest or Vitest).
-- No mocks — test actual implementation.
-- 33+ expect() calls across the suite (current baseline).
+- Prefer testing the real implementation. Mock only OpenCode context objects at the plugin boundary (`index.test.ts`, `tui.test.ts`).
+- 90 tests / 278 expect() calls across the suite (current baseline).
 
 ## Pull request flow
 
@@ -132,6 +134,17 @@ architecture:
 1. Update the relevant ADR file.
 2. Add a note to the changelog if user-facing.
 3. Reference the ADR in your PR description.
+
+## Release verification (manual E2E)
+
+Before tagging a release, verify the packed tarball in a clean OpenCode V2 install:
+
+1. `npm pack` and install the tarball in a clean project.
+2. `opencode plugin list` shows `opencode-failover` active.
+3. `/keychain` opens the dashboard, and model selection switches the session model.
+4. `keychain-setup`, `keychain-status`, `keychain-remove`, and `keychain-reset` tools work.
+5. A 429 and a 401 trigger automatic rotation and a TUI notice.
+6. Reloading or removing the plugin disposes hooks and RPC cleanly.
 
 ## License
 

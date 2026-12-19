@@ -5,28 +5,26 @@
 **Symptom**: A key is quarantined, but opencode still returns 429 on the
 same provider.
 
-**Cause**: opencode retries on the SAME key before the plugin's quarantine
-takes effect. This is by design — opencode's own retry logic
-(`packages/opencode/src/session/retry.ts`) fires in-place with backoff
-derived from `retry-after`. The plugin can only change the key for the NEXT
-attempt, not the current retry cycle.
+**Cause**: OpenCode may retry the same request before the plugin's retry
+override takes effect, and some requests can be issued outside a session
+hook (for example session-less generation).
 
 **Fix**: Wait for the current retry cycle to complete. The next request will
 use a different key. If 429 persists, the key may need a longer quarantine
-— check `keychain-status` for the quarantine timer.
+— check `/keychain-status` for the quarantine timer.
 
-## All keys disabled (401/403)
+## All keys disabled (401)
 
-**Symptom**: `keychain-status` shows all keys as DISABLED.
+**Symptom**: `/keychain-status` shows all keys as DISABLED.
 
-**Cause**: All configured API keys are invalid, revoked, or lack permissions.
+**Cause**: All configured API keys are invalid, revoked, or lack permissions
+(401), or returned a non-workspace 403.
 
 **Fix**:
 1. Check each key at the provider's dashboard.
-2. Generate new keys.
-3. Update config (env or `opencode.json`) and restart OpenCode.
-4. Disabled keys cannot be re-enabled without restarting — they are
-   permanently removed from rotation.
+2. Generate new keys and add them with the `keychain-setup` tool.
+3. Run the `keychain-reset` tool (or `/keychain-reset`, or `ctrl+r` in the
+   TUI dashboard) to put disabled keys back into rotation.
 
 ## Plugin not loading
 
@@ -48,12 +46,13 @@ use a different key. If 429 persists, the key may need a longer quarantine
    a `.env` file with `{PROVIDER}_API_KEYS=key1,key2`.
 
 4. **Plugin not in opencode.json**: The plugin is installed but not listed
-   in the `"plugin"` array. Fix: add `"opencode-failover"` to the plugin
-   list.
+   in the `"plugins"` array. Fix: add `"opencode-failover"` to the plugin
+   list (or run `opencode plugin add opencode-failover`).
 
-5. **.env file not in project root**: The plugin reads `.env` from the
-   project directory. Fix: ensure `.env` is at the same level as
-   `opencode.json`, or set `OPENCODE_FAILOVER_ENV_FILE` to a custom path.
+5. **.env file not in a loaded location**: The plugin loads `.env` from
+   `~/.env`, `~/.config/opencode/.env`, the project directory, and
+   `OPENCODE_FAILOVER_ENV_FILE`. Fix: move `.env` to one of those locations,
+   or set `OPENCODE_FAILOVER_ENV_FILE` to a custom path.
 
 ## .env file not being read
 
@@ -61,9 +60,10 @@ use a different key. If 429 persists, the key may need a longer quarantine
 
 **Possible causes**:
 
-1. **File not in project root**: The plugin reads `.env` from the project
-   directory (where `opencode.json` lives). Fix: move `.env` to the correct
-   location, or set `OPENCODE_FAILOVER_ENV_FILE=/path/to/.env`.
+1. **File not in a loaded location**: The plugin loads `.env` from
+   `~/.env`, `~/.config/opencode/.env`, the project directory, and
+   `OPENCODE_FAILOVER_ENV_FILE`. Fix: move `.env` to one of those locations,
+   or set `OPENCODE_FAILOVER_ENV_FILE=/path/to/.env`.
 
 2. **Wrong key format**: The `.env` file must use `{PROVIDER}_API_KEYS=...`
    format. Fix: check the key name matches the provider ID (e.g.,
@@ -103,8 +103,8 @@ Logs include:
 - Quarantine/disable decisions with reasons
 - Provider pool initialization
 
-Logs are written to opencode's internal logging system via
-`client.app.log()`. They appear in the opencode TUI's log output.
+Logs are written to stderr with an `[opencode-failover ...]` prefix and appear
+in OpenCode's server log (`~/.local/share/opencode/log/opencode.log`).
 
 ## Key pool state inspection
 
@@ -114,11 +114,11 @@ Ask the LLM in the TUI:
 
 Output format:
 ```
-## nvidia
-  nvapi...abc [w=2] — active
-  nvapi...def [w=1] — QUARANTINED until 2026-07-04T12:30:00Z
-  nvapi...ghi [w=1] — DISABLED: Auth/billing failed (401)
-  [1 active, 1 quarantined, 1 disabled]
+## nvidia (3 keys)
+  [active]   nvap...abc -- weight: 2x
+  [QUAR]     nvap...def -- until: 2026-07-04T12:30:00.000Z (60s backoff, error #1: Rate limited)
+  [DISABLED] nvap...ghi -- reason: Auth failed (401)
+  ### Summary: 1 active, 1 quarantined, 1 disabled
 ```
 
 ## Common error patterns
@@ -135,8 +135,11 @@ Output format:
 ## Performance considerations
 
 - The plugin adds minimal overhead: one `pool.pick()` call per LLM request
-  (O(1) array access) and one `classify()` call per error event.
-- No network calls — all state is in-memory.
-- No file I/O — config is read once at startup from env/options.
+  and one `classify()` call per error event.
+- No network calls on the hot path (the optional `opencode` org-id lookup is
+  cached per key with a 3s timeout).
+- Config is read at startup and re-scanned when the status tools run.
+- Pool mutations write the masked state file (`failover-state.json`) for the
+  TUI fallback; the hot path itself stays in memory.
 - The `keychain-status` tool does a linear scan of the pool (negligible for
   typical 2-10 key pools).

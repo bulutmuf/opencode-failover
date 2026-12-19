@@ -2,9 +2,7 @@
 
 ## Context
 
-`opencode-failover` intercepts HTTP responses directly via the patched `fetch`. The
-`classify()` function analyzes the status code, headers, and response body string
-to return one of four actions: `Rotate`, `Disable`, `Overload`, or `Ignore`.
+`opencode-failover` classifies failures from the native V2 `http.response` and `retry` hooks (and the scoped `fetch` fallback). The `classify()` function analyzes the status code, headers, and response body string to return one of four actions: `Rotate`, `Disable`, `Overload`, or `Ignore`.
 
 ## Decision Table
 
@@ -12,11 +10,13 @@ to return one of four actions: `Rotate`, `Disable`, `Overload`, or `Ignore`.
 |---|---|---|
 | 429 | Rotate | Rate limited — key temporarily unusable |
 | 401 | Disable | Auth failure — key is invalid or revoked |
-| 402 | Disable | Payment required — billing/credits exhausted |
+| 402 | Rotate | Payment required — quota/credits exhausted, recovers when credits return |
 | 403 | Disable | Forbidden — key lacks permissions |
+| 403 `Workspace access denied` / `FreeTierError` | Rotate | Key/workspace mismatch — try another key |
 | 5xx | Rotate | Server error — transient, try another key |
 | Body: `overloaded`, `capacity`, `quota`, `resourceexhausted` | Overload | Provider overloaded (applies 2s short backoff) |
 | Body: `rate limit`, `too many requests` | Rotate | Generic rate-limit text patterns |
+| Body: `FreeUsageLimitError`, `QuotaExceeded`, `insufficient quota`, `credit balance` | Rotate | Quota exhausted in V2 error shapes |
 | Body: `exhausted`, `unavailable` | Overload | Provider capacity exhausted |
 | Body: `rate increased too quickly` | Rotate | Provider throttle pattern |
 | Anthropic JSON `{ type: "error", error: { type: "too_many_requests" } }` | Rotate | Anthropic-specific |
@@ -62,10 +62,11 @@ OpenAI returns:
 
 When `Rotate` is chosen, retry-after is parsed in this order:
 
-1. `retry-after-ms` header (milliseconds, preferred).
-2. `retry-after` header as seconds (numeric).
-3. `retry-after` header as HTTP-date.
-4. Response body text matching `Quota resets in 4h 26m` or `resets in 45s`.
+1. `retryAfterMs` on the V2 session error (milliseconds, preferred).
+2. `retry-after-ms` header (milliseconds).
+3. `retry-after` header as seconds (numeric).
+4. `retry-after` header as HTTP-date.
+5. Response body text matching `Quota resets in 4h 26m` or `resets in 45s`.
 
 If none are present, the quarantine duration falls back to the exponential
 backoff strategy in ADR 02.
@@ -76,7 +77,9 @@ backoff strategy in ADR 02.
 |---|---|
 | 429 + retry-after-ms | `classify.test.ts` — parsed to quarantine duration |
 | ResourceExhausted | `classify.test.ts` — triggers Overload |
-| 401 / 402 / 403 | `classify.test.ts` — triggers Disable |
+| 401 | `classify.test.ts` — triggers Disable |
+| 402 | `classify.test.ts` — triggers Rotate |
+| 403 workspace mismatch | `classify.test.ts` — triggers Rotate |
 | 502 / 503 | `classify.test.ts` — triggers Rotate |
 | Message string duration | `classify.test.ts` — parses "in 4h 26m" into ms |
 | Other 4xx | `classify.test.ts` — ignored |

@@ -28,13 +28,13 @@ NVIDIA_API_KEYS="nvapi-xxx,nvapi-yyy,nvapi-zzz"
 
 ```json
 {
-  "plugin": [["opencode-failover", {
+  "plugins": [{ "package": "opencode-failover", "options": {
     "providers": {
       "nvidia": {
         "keys": ["nvapi-xxx", "nvapi-yyy", "nvapi-zzz"]
       }
     }
-  }]]
+  } }]
 }
 ```
 
@@ -74,13 +74,13 @@ Or in `opencode.json`:
 
 ```json
 {
-  "plugin": [["opencode-failover", {
+  "plugins": [{ "package": "opencode-failover", "options": {
     "providers": {
       "openrouter": {
         "keys": ["sk-or-v1-xxx", "sk-or-v1-yyy"]
       }
     }
-  }]]
+  } }]
 }
 ```
 
@@ -120,7 +120,7 @@ Or in `opencode.json`:
 
 ```json
 {
-  "plugin": [["opencode-failover", {
+  "plugins": [{ "package": "opencode-failover", "options": {
     "providers": {
       "anthropic": {
         "keys": ["sk-ant-xxx", "sk-ant-yyy"],
@@ -128,7 +128,7 @@ Or in `opencode.json`:
         "scheme": ""
       }
     }
-  }]]
+  } }]
 }
 ```
 
@@ -228,7 +228,7 @@ Or in `opencode.json`:
 
 ```json
 {
-  "plugin": [["opencode-failover", {
+  "plugins": [{ "package": "opencode-failover", "options": {
     "providers": {
       "my-provider": {
         "keys": ["key1", "key2", "key3"],
@@ -236,7 +236,7 @@ Or in `opencode.json`:
         "scheme": "Bearer"
       }
     }
-  }]]
+  } }]
 }
 ```
 
